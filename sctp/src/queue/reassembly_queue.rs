@@ -252,12 +252,42 @@ impl ReassemblyQueue {
         false
     }
 
-    pub(crate) fn read(&mut self, buf: &mut [u8]) -> Result<(usize, PayloadProtocolIdentifier)> {
-        // Check unordered first
+    /// Returns the total user_data length of the next readable message,
+    /// or None if no complete message is currently readable.
+    ///
+    /// Does NOT mutate the queue. Callers use this to size a buffer
+    /// before calling [`read`].
+    pub(crate) fn peek_read_size(&self) -> Option<usize> {
         let cset = if !self.unordered.is_empty() {
-            self.unordered.remove(0)
+            &self.unordered[0]
         } else if !self.ordered.is_empty() {
-            // Now, check ordered
+            let cset = &self.ordered[0];
+            if !cset.is_complete() {
+                return None;
+            }
+            if sna16gt(cset.ssn, self.next_ssn) {
+                return None;
+            }
+            cset
+        } else {
+            return None;
+        };
+
+        Some(cset.chunks.iter().map(|c| c.user_data.len()).sum())
+    }
+
+    pub(crate) fn read(&mut self, buf: &mut [u8]) -> Result<(usize, PayloadProtocolIdentifier)> {
+        // Determine the next readable ChunkSet and its required buffer size,
+        // WITHOUT mutating the queue. We only remove the set once we know it
+        // fits in `buf` — otherwise we return ErrShortBuffer so the caller
+        // can retry with a bigger buffer instead of losing data.
+        let required = if !self.unordered.is_empty() {
+            self.unordered[0]
+                .chunks
+                .iter()
+                .map(|c| c.user_data.len())
+                .sum::<usize>()
+        } else if !self.ordered.is_empty() {
             let cset = &self.ordered[0];
             if !cset.is_complete() {
                 return Err(Error::ErrTryAgain);
@@ -265,36 +295,38 @@ impl ReassemblyQueue {
             if sna16gt(cset.ssn, self.next_ssn) {
                 return Err(Error::ErrTryAgain);
             }
-            if cset.ssn == self.next_ssn {
-                // From RFC 4960 Sec 6.5:
-                self.next_ssn = self.next_ssn.wrapping_add(1);
-            }
-            self.ordered.remove(0)
+            cset.chunks.iter().map(|c| c.user_data.len()).sum::<usize>()
         } else {
             return Err(Error::ErrTryAgain);
         };
 
-        // Concat all fragments into the buffer
+        if required > buf.len() {
+            // Buffer too small — leave the ChunkSet in the queue so the caller
+            // can retry after allocating a larger buffer. Do NOT subtract from
+            // num_bytes; nothing has been consumed.
+            return Err(Error::ErrShortBuffer { size: required });
+        }
+
+        // Buffer fits — now actually consume the ChunkSet.
+        let cset = if !self.unordered.is_empty() {
+            self.unordered.remove(0)
+        } else {
+            if self.ordered[0].ssn == self.next_ssn {
+                // From RFC 4960 Sec 6.5:
+                self.next_ssn = self.next_ssn.wrapping_add(1);
+            }
+            self.ordered.remove(0)
+        };
+
         let mut n_written = 0;
-        let mut err = None;
         for c in &cset.chunks {
             let to_copy = c.user_data.len();
             self.subtract_num_bytes(to_copy);
-            if err.is_none() {
-                let n = std::cmp::min(to_copy, buf.len() - n_written);
-                buf[n_written..n_written + n].copy_from_slice(&c.user_data[..n]);
-                n_written += n;
-                if n < to_copy {
-                    err = Some(Error::ErrShortBuffer { size: buf.len() });
-                }
-            }
+            buf[n_written..n_written + to_copy].copy_from_slice(&c.user_data);
+            n_written += to_copy;
         }
 
-        if let Some(err) = err {
-            Err(err)
-        } else {
-            Ok((n_written, cset.ppi))
-        }
+        Ok((n_written, cset.ppi))
     }
 
     /// Use last_ssn to locate a chunkSet then remove it if the set has

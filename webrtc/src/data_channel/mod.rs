@@ -29,8 +29,16 @@ use crate::sctp_transport::RTCSctpTransport;
 use crate::stats::stats_collector::StatsCollector;
 use crate::stats::{DataChannelStats, StatsReportType};
 
-/// message size limit for Chromium
-const DATA_CHANNEL_BUFFER_SIZE: u16 = u16::MAX;
+// Sized to match the `a=max-message-size:262144` attribute we advertise
+// in our outgoing SDP (see peer_connection/sdp/mod.rs). The peer is
+// allowed to send messages up to this size; our read buffer must fit
+// the largest single reassembled SCTP message we promised to accept.
+//
+// Upstream webrtc-rs used u16::MAX (65535), which silently truncated
+// and dropped larger messages — notably the 262 KB StartGame/world-init
+// batch sent by Minecraft Bedrock Realms after ResourcePackClientResponse
+// (COMPLETED), causing the stream to get reset and the peer to ABORT.
+const DATA_CHANNEL_BUFFER_SIZE: usize = 262144;
 
 pub type OnMessageHdlrFn = Box<
     dyn (FnMut(DataChannelMessage) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>)
@@ -314,7 +322,7 @@ impl RTCDataChannel {
         on_close_handler: Arc<ArcSwapOption<Mutex<OnCloseHdlrFn>>>,
         on_error_handler: Arc<ArcSwapOption<Mutex<OnErrorHdlrFn>>>,
     ) {
-        let mut buffer = vec![0u8; DATA_CHANNEL_BUFFER_SIZE as usize];
+        let mut buffer = vec![0u8; DATA_CHANNEL_BUFFER_SIZE];
         loop {
             let (n, is_string) = tokio::select! {
                 _ = notify_rx.notified() => {

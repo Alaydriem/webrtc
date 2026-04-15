@@ -2178,7 +2178,16 @@ impl AssociationInternal {
             } else {
                 self.handle_init(p, c).await?
             }
-        } else if chunk_any.downcast_ref::<ChunkAbort>().is_some() {
+        } else if let Some(abort) = chunk_any.downcast_ref::<ChunkAbort>() {
+            // Surface the ABORT's error causes so we can diagnose why the peer tore
+            // down. Without this, webrtc-sctp discards the cause codes (RFC 4960
+            // §3.3.7) which would tell us e.g. User Initiated Abort, Protocol Violation,
+            // Unrecognized Chunk Type, etc.
+            log::error!(
+                "[{}] received SCTP ABORT from peer: {}",
+                self.name,
+                abort
+            );
             return Err(Error::ErrChunk);
         } else if let Some(c) = chunk_any.downcast_ref::<ChunkError>() {
             log::error!("[{}] error chunk, with following errors: {}", self.name, c);

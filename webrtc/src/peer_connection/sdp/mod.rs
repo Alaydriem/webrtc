@@ -362,6 +362,7 @@ pub(crate) async fn add_data_media_section(
     .with_value_attribute(ATTR_KEY_MID.to_owned(), params.mid_value)
     .with_property_attribute(RTCRtpTransceiverDirection::Sendrecv.to_string())
     .with_property_attribute("sctp-port:5000".to_owned())
+    .with_property_attribute("max-message-size:262144".to_owned())
     .with_ice_credentials(
         params.ice_params.username_fragment,
         params.ice_params.password,

@@ -773,7 +773,7 @@ fn test_reassembly_queue_should_fail_to_read_if_the_nex_ssn_is_not_ready() -> Re
 }
 
 #[test]
-fn test_reassembly_queue_detect_buffer_too_short() -> Result<()> {
+fn test_reassembly_queue_short_buffer_is_non_destructive() -> Result<()> {
     let mut rq = ReassemblyQueue::new(0);
 
     let org_ppi = PayloadProtocolIdentifier::Binary;
@@ -798,11 +798,19 @@ fn test_reassembly_queue_detect_buffer_too_short() -> Result<()> {
     if let Err(err) = result {
         assert_eq!(
             err,
-            Error::ErrShortBuffer { size: 8 },
-            "read() should not succeed"
+            Error::ErrShortBuffer { size: 10 },
+            "short-buffer error should report the required message size"
         );
     }
-    assert_eq!(rq.get_num_bytes(), 0, "num bytes mismatch");
+    assert_eq!(rq.get_num_bytes(), 10, "num bytes retained on short-buffer — data not consumed");
+
+    // With a correctly-sized buffer, the retained message is now readable.
+    let mut buf2 = vec![0u8; 10];
+    let (n, ppi) = rq.read(&mut buf2)?;
+    assert_eq!(n, 10, "read should return full message on retry");
+    assert_eq!(&buf2[..n], b"0123456789", "retry must return the full retained payload");
+    assert_eq!(ppi, PayloadProtocolIdentifier::Binary, "ppi preserved across retry");
+    assert_eq!(rq.get_num_bytes(), 0, "num bytes drained after successful read");
 
     Ok(())
 }
