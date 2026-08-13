@@ -189,3 +189,86 @@ async fn test_client_nonce_expiration() -> Result<()> {
 
     Ok(())
 }
+
+// ── ALTERNATE-SERVER (300 Try Alternate) handling ────────────────────────────
+
+fn build_error_response(code: ErrorCode, alternate: Option<SocketAddr>) -> Result<Message> {
+    let mut res = Message::new();
+    res.build(&[
+        Box::new(TransactionId::new()),
+        Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_ERROR_RESPONSE)),
+        Box::new(ErrorCodeAttribute {
+            code,
+            reason: b"reason".to_vec(),
+        }),
+    ])?;
+    if let Some(addr) = alternate {
+        let alt = AlternateServer {
+            ip: addr.ip(),
+            port: addr.port(),
+        };
+        alt.add_to_as(&mut res, ATTR_ALTERNATE_SERVER)?;
+    }
+    Ok(res)
+}
+
+#[test]
+fn test_alternate_server_parsed_from_300_response() -> Result<()> {
+    let expected: SocketAddr = "20.202.26.5:3478".parse().unwrap();
+    let res = build_error_response(CODE_TRY_ALTERNATE, Some(expected))?;
+    assert_eq!(alternate_server(&res), Some(expected));
+    Ok(())
+}
+
+#[test]
+fn test_alternate_server_ignored_for_other_error_codes() -> Result<()> {
+    let addr: SocketAddr = "20.202.26.5:3478".parse().unwrap();
+    let res = build_error_response(CODE_UNAUTHORIZED, Some(addr))?;
+    assert_eq!(alternate_server(&res), None);
+    Ok(())
+}
+
+#[test]
+fn test_alternate_server_requires_attribute() -> Result<()> {
+    let res = build_error_response(CODE_TRY_ALTERNATE, None)?;
+    assert_eq!(alternate_server(&res), None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_follow_alternate_server_guards() -> Result<()> {
+    let conn = UdpSocket::bind("0.0.0.0:0").await?;
+    let client = Client::new(ClientConfig {
+        stun_serv_addr: String::new(),
+        turn_serv_addr: "127.0.0.1:3478".to_string(),
+        username: "user".to_string(),
+        password: "pass".to_string(),
+        realm: String::new(),
+        software: String::new(),
+        rto_in_ms: 0,
+        conn: Arc::new(conn),
+        vnet: None,
+    })
+    .await?;
+
+    let mut ci = client.client_internal.lock().await;
+    let mut visited = vec![ci.turn_serv_addr.clone()];
+
+    // Address-family mismatch is refused.
+    assert!(!ci.follow_alternate_server("[::1]:3478".parse().unwrap(), &mut visited));
+    assert_eq!(ci.turn_serv_addr, "127.0.0.1:3478");
+
+    // A fresh same-family alternate is followed and becomes the new target.
+    assert!(ci.follow_alternate_server("127.0.0.2:3478".parse().unwrap(), &mut visited));
+    assert_eq!(ci.turn_serv_addr, "127.0.0.2:3478");
+
+    // Redirecting back to an already-visited server is a loop — refused.
+    assert!(!ci.follow_alternate_server("127.0.0.1:3478".parse().unwrap(), &mut visited));
+
+    // Budget: MAX_ALLOCATE_REDIRECTS redirects total, then refuse.
+    assert!(ci.follow_alternate_server("127.0.0.3:3478".parse().unwrap(), &mut visited));
+    assert!(ci.follow_alternate_server("127.0.0.4:3478".parse().unwrap(), &mut visited));
+    assert!(!ci.follow_alternate_server("127.0.0.5:3478".parse().unwrap(), &mut visited));
+
+    Ok(())
+}

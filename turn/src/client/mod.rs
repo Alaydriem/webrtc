@@ -16,6 +16,7 @@ use base64::prelude::BASE64_STANDARD;
 use base64::Engine;
 use binding::*;
 use relay_conn::*;
+use stun::addr::AlternateServer;
 use stun::agent::*;
 use stun::attributes::*;
 use stun::error_code::*;
@@ -44,6 +45,23 @@ use crate::proto::PROTO_UDP;
 const DEFAULT_RTO_IN_MS: u16 = 200;
 const MAX_DATA_BUFFER_SIZE: usize = u16::MAX as usize; // message size limit for Chromium
 const MAX_READ_QUEUE_SIZE: usize = 1024;
+// RFC 5766 §6.4 / RFC 8656 §7.4: on a 300 (Try Alternate) allocate error the
+// client SHOULD retry against the ALTERNATE-SERVER. Bound the redirect chain
+// to avoid loops between misconfigured servers.
+const MAX_ALLOCATE_REDIRECTS: usize = 3;
+
+/// Extract the ALTERNATE-SERVER address from a 300 (Try Alternate) allocate
+/// error response. Returns `None` for any other error code or when the
+/// attribute is missing/malformed.
+fn alternate_server(res: &Message) -> Option<SocketAddr> {
+    let mut code = ErrorCodeAttribute::default();
+    if code.get_from(res).is_err() || code.code != CODE_TRY_ALTERNATE {
+        return None;
+    }
+    let mut alt = AlternateServer::default();
+    alt.get_from_as(res, ATTR_ALTERNATE_SERVER).ok()?;
+    Some(SocketAddr::new(alt.ip, alt.port))
+}
 
 //              interval [msec]
 // 0: 0 ms      +500
@@ -509,6 +527,48 @@ impl ClientInternal {
         bm.find_by_number(ch_num).map(|b| b.addr)
     }
 
+    /// Follow a 300 (Try Alternate) redirect: point `turn_serv_addr` at the
+    /// alternate server if the redirect budget allows, the server has not been
+    /// visited before (loop protection), and the address family matches the
+    /// current server's. Returns `true` when the caller should retry.
+    fn follow_alternate_server(
+        &mut self,
+        alternate: SocketAddr,
+        visited: &mut Vec<String>,
+    ) -> bool {
+        let alternate_str = alternate.to_string();
+
+        if visited.len() > MAX_ALLOCATE_REDIRECTS {
+            log::warn!(
+                "not following ALTERNATE-SERVER {alternate_str}: redirect budget ({MAX_ALLOCATE_REDIRECTS}) exhausted"
+            );
+            return false;
+        }
+        if visited.contains(&alternate_str) {
+            log::warn!("not following ALTERNATE-SERVER {alternate_str}: redirect loop detected");
+            return false;
+        }
+        // The socket is already bound; only follow an alternate we can reach
+        // over the same address family (RFC 8656 §7.4).
+        if let Ok(current) = SocketAddr::from_str(&self.turn_serv_addr) {
+            if current.is_ipv4() != alternate.is_ipv4() {
+                log::warn!(
+                    "not following ALTERNATE-SERVER {alternate_str}: address family differs from {}",
+                    self.turn_serv_addr
+                );
+                return false;
+            }
+        }
+
+        log::info!(
+            "following ALTERNATE-SERVER redirect: {} -> {alternate_str}",
+            self.turn_serv_addr
+        );
+        visited.push(alternate_str.clone());
+        self.turn_serv_addr = alternate_str;
+        true
+    }
+
     /// Sends a TURN allocation request to the given transport address.
     async fn allocate(&mut self) -> Result<RelayConnConfig> {
         {
@@ -519,61 +579,89 @@ impl ClientInternal {
             }
         }
 
-        let mut msg = Message::new();
-        msg.build(&[
-            Box::new(TransactionId::new()),
-            Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_REQUEST)),
-            Box::new(RequestedTransport {
-                protocol: PROTO_UDP,
-            }),
-            Box::new(FINGERPRINT),
-        ])?;
+        // Servers may answer either allocate transaction with a 300 (Try
+        // Alternate) + ALTERNATE-SERVER, in which case the whole exchange is
+        // restarted against the alternate (realm/nonce are per-server).
+        // Microsoft's TURN front door (relay.communication.microsoft.com)
+        // always redirects to a regional relay this way.
+        let mut visited: Vec<String> = vec![self.turn_serv_addr.clone()];
 
-        log::debug!("client.Allocate call PerformTransaction 1");
-        let tr_res = self
-            .perform_transaction(&msg, &self.turn_serv_addr.clone(), false)
-            .await?;
-        let res = tr_res.msg;
+        let res = 'redirect: loop {
+            let mut msg = Message::new();
+            msg.build(&[
+                Box::new(TransactionId::new()),
+                Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_REQUEST)),
+                Box::new(RequestedTransport {
+                    protocol: PROTO_UDP,
+                }),
+                Box::new(FINGERPRINT),
+            ])?;
 
-        // Anonymous allocate failed, trying to authenticate.
-        let nonce = Nonce::get_from_as(&res, ATTR_NONCE)?;
-        self.realm = Realm::get_from_as(&res, ATTR_REALM)?;
+            log::debug!("client.Allocate call PerformTransaction 1");
+            let tr_res = self
+                .perform_transaction(&msg, &self.turn_serv_addr.clone(), false)
+                .await?;
+            let res = tr_res.msg;
 
-        self.integrity = MessageIntegrity::new_long_term_integrity(
-            self.username.text.clone(),
-            self.realm.text.clone(),
-            self.password.clone(),
-        );
-
-        // Trying to authorize.
-        msg.build(&[
-            Box::new(TransactionId::new()),
-            Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_REQUEST)),
-            Box::new(RequestedTransport {
-                protocol: PROTO_UDP,
-            }),
-            Box::new(self.username.clone()),
-            Box::new(self.realm.clone()),
-            Box::new(nonce.clone()),
-            Box::new(self.integrity.clone()),
-            Box::new(FINGERPRINT),
-        ])?;
-
-        log::debug!("client.Allocate call PerformTransaction 2");
-        let tr_res = self
-            .perform_transaction(&msg, &self.turn_serv_addr.clone(), false)
-            .await?;
-        let res = tr_res.msg;
-
-        if res.typ.class == CLASS_ERROR_RESPONSE {
-            let mut code = ErrorCodeAttribute::default();
-            let result = code.get_from(&res);
-            if result.is_err() {
-                return Err(Error::Other(format!("{}", res.typ)));
-            } else {
-                return Err(Error::Other(format!("{} (error {})", res.typ, code)));
+            if res.typ.class == CLASS_ERROR_RESPONSE {
+                if let Some(alternate) = alternate_server(&res) {
+                    if self.follow_alternate_server(alternate, &mut visited) {
+                        continue 'redirect;
+                    }
+                    let mut code = ErrorCodeAttribute::default();
+                    let _ = code.get_from(&res);
+                    return Err(Error::Other(format!("{} (error {})", res.typ, code)));
+                }
             }
-        }
+
+            // Anonymous allocate failed, trying to authenticate.
+            let nonce = Nonce::get_from_as(&res, ATTR_NONCE)?;
+            self.realm = Realm::get_from_as(&res, ATTR_REALM)?;
+
+            self.integrity = MessageIntegrity::new_long_term_integrity(
+                self.username.text.clone(),
+                self.realm.text.clone(),
+                self.password.clone(),
+            );
+
+            // Trying to authorize.
+            msg.build(&[
+                Box::new(TransactionId::new()),
+                Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_REQUEST)),
+                Box::new(RequestedTransport {
+                    protocol: PROTO_UDP,
+                }),
+                Box::new(self.username.clone()),
+                Box::new(self.realm.clone()),
+                Box::new(nonce.clone()),
+                Box::new(self.integrity.clone()),
+                Box::new(FINGERPRINT),
+            ])?;
+
+            log::debug!("client.Allocate call PerformTransaction 2");
+            let tr_res = self
+                .perform_transaction(&msg, &self.turn_serv_addr.clone(), false)
+                .await?;
+            let res = tr_res.msg;
+
+            if res.typ.class == CLASS_ERROR_RESPONSE {
+                if let Some(alternate) = alternate_server(&res) {
+                    if self.follow_alternate_server(alternate, &mut visited) {
+                        continue 'redirect;
+                    }
+                }
+                let mut code = ErrorCodeAttribute::default();
+                let result = code.get_from(&res);
+                if result.is_err() {
+                    return Err(Error::Other(format!("{}", res.typ)));
+                } else {
+                    return Err(Error::Other(format!("{} (error {})", res.typ, code)));
+                }
+            }
+
+            break 'redirect (res, nonce);
+        };
+        let (res, nonce) = res;
 
         // Getting relayed addresses from response.
         let mut relayed = RelayedAddress::default();

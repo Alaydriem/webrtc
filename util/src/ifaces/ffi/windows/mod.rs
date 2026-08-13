@@ -14,7 +14,7 @@ const MAX_DNS_SUFFIX_STRING_LENGTH: usize = 256;
 pub const IP_ADAPTER_IPV4_ENABLED: DWORD = 0x0080;
 pub const IP_ADAPTER_IPV6_ENABLED: DWORD = 0x0100;
 
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::{io, mem, ptr};
 
 use winapi::shared::winerror::{
@@ -264,7 +264,12 @@ unsafe fn v6_socket_from_adapter(unicast_addr: &IpAdapterUnicastAddress) -> Sock
     let sock_addr6: *const SOCKADDR_IN6 = socket_addr.lpSockaddr as *const SOCKADDR_IN6;
     let in6_addr: SOCKADDR_IN6 = *sock_addr6;
 
-    let v6_addr = (*in6_addr.sin6_addr.u.Word()).into();
+    // `sin6_addr` stores the address as 16 raw bytes in network order.
+    // `Ipv6Addr: From<[u8; 16]>` expects exactly that, so the byte view is the
+    // correct one. The previous `Word()` ([u16; 8]) view read each group as a
+    // host-order (little-endian) integer, byte-swapping every group:
+    // fe80::1 came out as 80fe::100.
+    let v6_addr = Ipv6Addr::from(*in6_addr.sin6_addr.u.Byte());
 
     SocketAddrV6::new(
         v6_addr,
@@ -389,5 +394,53 @@ unsafe fn is_ipv6_enabled(unicast_addr: &IpAdapterUnicastAddress) -> bool {
         sa_family == AF_INET6 as u16
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression test for the IPv6 byte-order bug: `sin6_addr` holds raw
+    /// network-order bytes, and reading them through the `Word()` ([u16; 8])
+    /// view byte-swapped every group on little-endian targets
+    /// (fe80::1 -> 80fe::100).
+    #[test]
+    fn v6_socket_from_adapter_preserves_network_byte_order() {
+        let addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0xc4f4, 0xef1e, 0x099c, 0x532f);
+
+        let mut sockaddr: SOCKADDR_IN6 = unsafe { mem::zeroed() };
+        sockaddr.sin6_family = AF_INET6 as u16;
+        unsafe {
+            *sockaddr.sin6_addr.u.Byte_mut() = addr.octets();
+            *sockaddr.u.sin6_scope_id_mut() = 2;
+        }
+
+        let mut unicast: IpAdapterUnicastAddress = unsafe { mem::zeroed() };
+        unicast.address.lpSockaddr =
+            &mut sockaddr as *mut SOCKADDR_IN6 as *mut winapi::shared::ws2def::SOCKADDR;
+        unicast.address.iSockaddrLength = mem::size_of::<SOCKADDR_IN6>() as i32;
+
+        let v6 = unsafe { v6_socket_from_adapter(&unicast) };
+        assert_eq!(*v6.ip(), addr, "address must not be byte-swapped");
+        assert_eq!(v6.scope_id(), 2);
+    }
+
+    #[test]
+    fn v6_socket_from_adapter_loopback() {
+        let mut sockaddr: SOCKADDR_IN6 = unsafe { mem::zeroed() };
+        sockaddr.sin6_family = AF_INET6 as u16;
+        unsafe {
+            *sockaddr.sin6_addr.u.Byte_mut() = Ipv6Addr::LOCALHOST.octets();
+        }
+
+        let mut unicast: IpAdapterUnicastAddress = unsafe { mem::zeroed() };
+        unicast.address.lpSockaddr =
+            &mut sockaddr as *mut SOCKADDR_IN6 as *mut winapi::shared::ws2def::SOCKADDR;
+        unicast.address.iSockaddrLength = mem::size_of::<SOCKADDR_IN6>() as i32;
+
+        let v6 = unsafe { v6_socket_from_adapter(&unicast) };
+        // The bug rendered ::1 as ::100.
+        assert_eq!(*v6.ip(), Ipv6Addr::LOCALHOST);
     }
 }
